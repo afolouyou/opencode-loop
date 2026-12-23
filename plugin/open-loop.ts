@@ -140,6 +140,7 @@ export default Plugin.define({
   id: "open-loop",
   async setup(ctx) {
     const inFlight = new Set<string>()
+    const lastIdleAt = new Map<string, number>()
     const textBuffers = new Map<string, TextBuffer>()
 
     type StorageValue = Parameters<typeof ctx.storage.set>[1]
@@ -191,6 +192,13 @@ export default Plugin.define({
     }
 
     const handleIdle = async (sessionID: string) => {
+      // session.idle and session.status(idle) can describe the same transition.
+      const now = Date.now()
+      if (now - (lastIdleAt.get(sessionID) ?? 0) < 2_000) {
+        await debugLog("idle.skip", { sessionID, reason: "cooldown" })
+        return
+      }
+      lastIdleAt.set(sessionID, now)
       if (inFlight.has(sessionID)) {
         await debugLog("idle.skip", { sessionID, reason: "already-in-flight" })
         return
@@ -304,16 +312,21 @@ export default Plugin.define({
     })
     void (async () => {
       await debugLog("stream.open")
-      for await (const event of ctx.event.subscribe({
-        types: ["session.idle", "session.text.ended"],
-        signal: controller.signal,
-      })) {
+      const seenTypes = new Set<string>()
+      for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
+        if (!seenTypes.has(event.type)) {
+          seenTypes.add(event.type)
+          await debugLog("event.type", { type: event.type })
+        }
         if (event.type === "session.text.ended") {
           const { sessionID, assistantMessageID, ordinal, text } = event.data
           recordText(sessionID, assistantMessageID, ordinal, text)
           await debugLog("event.text.ended", { sessionID, assistantMessageID, ordinal, length: text.length })
         } else if (event.type === "session.idle") {
           await debugLog("event.idle", { sessionID: event.data.sessionID })
+          await handleIdle(event.data.sessionID)
+        } else if (event.type === "session.status" && event.data.status.type === "idle") {
+          await debugLog("event.status.idle", { sessionID: event.data.sessionID })
           await handleIdle(event.data.sessionID)
         }
       }
