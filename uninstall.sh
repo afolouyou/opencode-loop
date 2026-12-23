@@ -1,6 +1,6 @@
 #!/bin/bash
 
-# OpenLoop Uninstall Script for OpenCode
+# OpenLoop Uninstall Script for OpenCode V2
 # Usage: ./uninstall.sh
 # Or: curl -fsSL https://raw.githubusercontent.com/square-key-labs/opencode-loop/main/uninstall.sh | bash
 
@@ -32,17 +32,21 @@ main() {
 
     # Remove files
     echo -e "${BLUE}Removing files...${NC}"
-    rm -f "${OPENCODE_DIR}/plugin/open-loop.ts"
+    rm -rf "${OPENCODE_DIR}/plugins/open-loop"
     rm -f "${OPENCODE_DIR}/command/loop.md"
     rm -f "${OPENCODE_DIR}/command/cancel-loop.md"
     rm -f "${OPENCODE_DIR}/command/loop-status.md"
+    rm -f "${OPENCODE_DIR}/command/loop-resume.md"
+    # Legacy V1 layout
+    rm -f "${OPENCODE_DIR}/plugin/open-loop.ts"
     echo -e "${GREEN}✓ Files removed${NC}"
 
-    # Clean up state files
+    # Clean up legacy state files
     find "${OPENCODE_DIR}" -name "open-loop.state.json" -delete 2>/dev/null || true
     echo -e "${GREEN}✓ State files cleaned${NC}"
 
     # Remove empty dirs
+    rmdir "${OPENCODE_DIR}/plugins" 2>/dev/null || true
     rmdir "${OPENCODE_DIR}/plugin" 2>/dev/null || true
     rmdir "${OPENCODE_DIR}/command" 2>/dev/null || true
 
@@ -51,7 +55,6 @@ main() {
     echo -e "${GREEN}           OpenLoop Uninstalled!${NC}"
     echo -e "${GREEN}═══════════════════════════════════════════════════════════${NC}"
     echo ""
-    echo -e "${GREEN}Restart OpenCode to apply changes.${NC}"
 }
 
 # Run main function - this ensures entire script is downloaded before execution

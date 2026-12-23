@@ -2,15 +2,18 @@
 
 A self-referential loop plugin for [OpenCode](https://opencode.ai) that keeps the AI working on a task until completion. Inspired by the "Ralph Wiggum" agentic loop technique.
 
+> **OpenCode V2 only.** V1 plugin implementations do not run on V2; this plugin targets the V2 plugin API (`@opencode/plugin`).
+
 ## What is OpenLoop?
 
-OpenLoop allows you to give OpenCode a task and have it keep working on it automatically until it's done. When the AI goes idle, the same prompt is sent again, allowing it to continue working. The loop continues until:
+OpenLoop lets you give OpenCode a task and have it keep working on it automatically until it's done. When the AI goes idle, the same prompt is sent again, so it can continue working. The loop stops when:
 
 1. The AI outputs a completion signal (`<promise>DONE</promise>`)
-2. Maximum iterations are reached (if set)
-3. You manually cancel it
+2. Maximum iterations are reached (if set) — the loop is paused, not deleted
+3. No progress is detected (two consecutive iterations with no file changes) — the loop is paused
+4. You cancel it
 
-This is perfect for iterative tasks like:
+This is useful for iterative tasks like:
 
 - "Fix all TypeScript errors"
 - "Make all tests pass"
@@ -35,7 +38,7 @@ cd opencode-loop
 
 ### Requirements
 
-- [OpenCode](https://opencode.ai) installed
+- [OpenCode](https://opencode.ai) V2
 - [Bun](https://bun.sh) (will be installed automatically if missing)
 
 ## Usage
@@ -59,6 +62,12 @@ cd opencode-loop
 /loop-status
 ```
 
+### Resume a Paused Loop
+
+```
+/loop-resume
+```
+
 ### Cancel a Loop
 
 ```
@@ -67,19 +76,21 @@ cd opencode-loop
 
 ## Options
 
-| Option                      | Description                                  | Default |
-| --------------------------- | -------------------------------------------- | ------- |
-| `--max-iterations N`        | Maximum number of iterations (0 = unlimited) | `0`     |
-| `--completion-promise TEXT` | Custom completion signal text                | `DONE`  |
+| Option                      | Description                                       | Default |
+| --------------------------- | ------------------------------------------------- | ------- |
+| `--max-iterations N`        | Maximum number of re-sends (0 = unlimited)         | `0`     |
+| `--completion-promise TEXT` | Custom completion signal text                     | `DONE`  |
 
 ## How It Works
 
-1. You start a loop with `/loop <your task>`
-2. OpenCode works on the task
-3. When it goes idle, the plugin automatically sends the prompt again
-4. The AI sees its previous work in the files and continues
-5. When the task is truly complete, the AI outputs `<promise>DONE</promise>`
-6. The loop ends
+1. You start a loop with `/loop <your task>`; the `openloop-start` tool saves the loop state (via the plugin storage API, keyed by session).
+2. OpenCode works on the task.
+3. When the session goes idle, the plugin checks the assistant's output.
+4. If the completion promise is present, the loop ends. Otherwise the prompt is sent again with an iteration header.
+5. The AI sees its previous work in the files and continues.
+6. When the task is truly complete, the AI outputs `<promise>DONE</promise>`.
+
+Only the idle of the session that owns the loop triggers a re-send, and assistant text is tracked per session, so multiple open sessions don't interfere with each other.
 
 ### Completion Detection
 
@@ -95,14 +106,21 @@ Or with a custom promise:
 <promise>YOUR_CUSTOM_TEXT</promise>
 ```
 
+### Stagnation Detection
+
+Between iterations the plugin fingerprints the git working tree (`git status` + `git diff HEAD`). If nothing changes for two consecutive iterations, the loop pauses instead of burning tokens. Use `/loop-resume` after fixing the cause.
+
 ## Files Installed
 
-| File             | Location               | Description            |
-| ---------------- | ---------------------- | ---------------------- |
-| `open-loop.ts`   | `~/.opencode/plugin/`  | Main plugin file       |
-| `loop.md`        | `~/.opencode/command/` | `/loop` command        |
-| `cancel-loop.md` | `~/.opencode/command/` | `/cancel-loop` command |
-| `loop-status.md` | `~/.opencode/command/` | `/loop-status` command |
+| File             | Location                     | Description            |
+| ---------------- | ---------------------------- | ---------------------- |
+| `open-loop.ts`   | `~/.opencode/plugins/open-loop/index.ts` | Main plugin |
+| `loop.md`        | `~/.opencode/command/`       | `/loop` command        |
+| `cancel-loop.md` | `~/.opencode/command/`       | `/cancel-loop` command |
+| `loop-status.md` | `~/.opencode/command/`       | `/loop-status` command |
+| `loop-resume.md` | `~/.opencode/command/`       | `/loop-resume` command |
+
+Loop state is stored by OpenCode's plugin storage, not in the project directory.
 
 ## Uninstallation
 
@@ -121,10 +139,11 @@ Or if you cloned the repo:
 ### Manual Uninstallation
 
 ```bash
-rm ~/.opencode/plugin/open-loop.ts
+rm -rf ~/.opencode/plugins/open-loop
 rm ~/.opencode/command/loop.md
 rm ~/.opencode/command/cancel-loop.md
 rm ~/.opencode/command/loop-status.md
+rm ~/.opencode/command/loop-resume.md
 ```
 
 ## Example Session
@@ -151,29 +170,24 @@ All TypeScript errors have been fixed and the build passes successfully!
 
 <promise>DONE</promise>
 
-✅ OpenLoop: Completion detected! <promise>DONE</promise>
-   Finished after 2 iteration(s).
+✅ OpenLoop: Completion detected! <promise>DONE</promise> after 2 iteration(s).
 ```
 
 ## Troubleshooting
 
 ### Loop not starting?
 
-1. Make sure you restarted OpenCode after installation
-2. Check that the plugin file exists: `ls ~/.opencode/plugin/open-loop.ts`
-3. Verify dependencies are installed: `cd ~/.opencode && bun install`
+1. Make sure the plugin file exists: `ls ~/.opencode/plugins/open-loop/index.ts`
+2. Verify dependencies are installed: `cd ~/.opencode && bun install`
+3. Check the OpenCode server log for `OpenLoop` errors.
 
 ### Loop not stopping?
 
 The AI must output `<promise>DONE</promise>` (or your custom promise) for the loop to end. You can always use `/cancel-loop` to force stop.
 
-### State file issues?
+### Loop paused?
 
-If a loop gets stuck, you can manually clear the state:
-
-```bash
-find ~ -name "open-loop.state.json" -path "*/.opencode/*" -delete
-```
+`/loop-status` shows the reason (max iterations or no progress). Use `/loop-resume` to continue.
 
 ## Contributing
 
