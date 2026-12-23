@@ -191,6 +191,16 @@ export default Plugin.define({
       return false
     }
 
+    const ownsSession = async (sessionID: string): Promise<boolean | undefined> => {
+      try {
+        const info = await ctx.session.get({ sessionID })
+        return String(info.location.directory) === String(ctx.location.directory)
+      } catch (error) {
+        await debugLog("owner.error", { sessionID, error: String(error) })
+        return undefined
+      }
+    }
+
     const handleIdle = async (sessionID: string) => {
       // session.idle and session.status(idle) can describe the same transition.
       const now = Date.now()
@@ -199,6 +209,15 @@ export default Plugin.define({
         return
       }
       lastIdleAt.set(sessionID, now)
+
+      // Events are broadcast to every plugin instance (one per location):
+      // only the instance owning the session's location may act.
+      const owns = await ownsSession(sessionID)
+      if (owns !== true) {
+        await debugLog("idle.skip", { sessionID, reason: owns === false ? "not-owner" : "owner-unknown" })
+        return
+      }
+
       if (inFlight.has(sessionID)) {
         await debugLog("idle.skip", { sessionID, reason: "already-in-flight" })
         return
@@ -313,7 +332,17 @@ export default Plugin.define({
     void (async () => {
       await debugLog("stream.open")
       const seenTypes = new Set<string>()
-      for await (const event of ctx.event.subscribe({ signal: controller.signal })) {
+      for await (const event of ctx.event.subscribe({
+        types: [
+          "session.text.ended",
+          "session.execution.succeeded",
+          "session.execution.failed",
+          "session.execution.interrupted",
+          "session.idle",
+          "session.status",
+        ],
+        signal: controller.signal,
+      })) {
         if (!seenTypes.has(event.type)) {
           seenTypes.add(event.type)
           await debugLog("event.type", { type: event.type })
@@ -322,6 +351,11 @@ export default Plugin.define({
           const { sessionID, assistantMessageID, ordinal, text } = event.data
           recordText(sessionID, assistantMessageID, ordinal, text)
           await debugLog("event.text.ended", { sessionID, assistantMessageID, ordinal, length: text.length })
+        } else if (event.type === "session.execution.succeeded") {
+          await debugLog("event.execution.succeeded", { sessionID: event.data.sessionID })
+          await handleIdle(event.data.sessionID)
+        } else if (event.type === "session.execution.failed" || event.type === "session.execution.interrupted") {
+          await debugLog("event.execution.ended", { sessionID: event.data.sessionID, type: event.type })
         } else if (event.type === "session.idle") {
           await debugLog("event.idle", { sessionID: event.data.sessionID })
           await handleIdle(event.data.sessionID)
