@@ -1,9 +1,30 @@
 import { Plugin } from "@opencode/plugin"
 import { execFile } from "node:child_process"
 import { createHash } from "node:crypto"
+import { appendFile, mkdir } from "node:fs/promises"
+import { homedir } from "node:os"
+import { dirname, join } from "node:path"
 import { promisify } from "node:util"
 
 const execFileAsync = promisify(execFile)
+
+/** Append-only diagnostics, because plugin console output does not reach the server log. */
+const debugLogPath = () =>
+  join(
+    process.env.XDG_STATE_HOME ?? join(process.env.HOME ?? homedir(), ".local", "state"),
+    "opencode",
+    "openloop.log",
+  )
+
+const debugLog = async (event: string, data?: Record<string, unknown>) => {
+  try {
+    const path = debugLogPath()
+    await mkdir(dirname(path), { recursive: true })
+    await appendFile(path, `${JSON.stringify({ time: new Date().toISOString(), event, ...data })}\n`)
+  } catch {
+    // Diagnostics must never break the loop.
+  }
+}
 
 /**
  * OpenLoop Plugin for OpenCode V2
@@ -170,16 +191,28 @@ export default Plugin.define({
     }
 
     const handleIdle = async (sessionID: string) => {
-      if (inFlight.has(sessionID)) return
+      if (inFlight.has(sessionID)) {
+        await debugLog("idle.skip", { sessionID, reason: "already-in-flight" })
+        return
+      }
       inFlight.add(sessionID)
       try {
         const state = await readState(sessionID)
         const text = latestText(sessionID)
         textBuffers.delete(sessionID)
+        await debugLog("idle.begin", {
+          sessionID,
+          hasState: !!state,
+          active: state?.active,
+          paused: state?.paused,
+          iteration: state?.iteration,
+          textLength: text.length,
+        })
         if (!state?.active || state.paused) return
 
         // Completion detection: only assistant text of this session is buffered.
         if (containsPromise(text, state.completionPromise)) {
+          await debugLog("idle.complete", { sessionID, iteration: state.iteration })
           console.log(
             `\n✅ OpenLoop: Completion detected! <promise>${state.completionPromise}</promise> ` +
               `after ${state.iteration} iteration(s).`,
@@ -192,6 +225,7 @@ export default Plugin.define({
           state.paused = true
           state.lastError = `Max iterations (${state.maxIterations}) reached`
           await writeState(state)
+          await debugLog("idle.pause", { sessionID, reason: "max-iterations", iteration: state.iteration })
           console.log(`\n🛑 OpenLoop: max iterations (${state.maxIterations}) reached. Loop paused.`)
           return
         }
@@ -199,10 +233,12 @@ export default Plugin.define({
         // Wait for background subagents instead of re-sending the prompt.
         try {
           if (await hasBusyChildren(sessionID)) {
+            await debugLog("idle.wait", { sessionID, reason: "busy-subagent" })
             console.log(`\n⏳ OpenLoop: subagent still running in ${sessionID}; waiting.`)
             return
           }
         } catch (error) {
+          await debugLog("children.error", { sessionID, error: String(error) })
           console.error(`\n⚠️ OpenLoop: could not check child sessions:`, error)
         }
 
@@ -211,6 +247,14 @@ export default Plugin.define({
         const workingDirectory = state.workingDirectory ?? String(ctx.location.directory)
         if (stallLimit > 0) {
           const fingerprint = await gitFingerprint(workingDirectory)
+          await debugLog("idle.fingerprint", {
+            sessionID,
+            workingDirectory,
+            hasFingerprint: !!fingerprint,
+            same: fingerprint !== undefined && state.lastFingerprint === fingerprint,
+            stalled: state.stalledIterations,
+            stallLimit,
+          })
           if (fingerprint) {
             if (state.lastFingerprint === fingerprint) {
               state.stalledIterations++
@@ -222,6 +266,7 @@ export default Plugin.define({
               state.paused = true
               state.lastError = `No changes detected in ${workingDirectory} for ${state.stalledIterations} consecutive iterations`
               await writeState(state)
+              await debugLog("idle.pause", { sessionID, reason: "stalled", iteration: state.iteration })
               console.log(`\n🛑 OpenLoop: no progress detected. Loop paused in ${sessionID}.`)
               return
             }
@@ -231,6 +276,7 @@ export default Plugin.define({
         state.iteration++
         state.lastError = undefined
         await writeState(state)
+        await debugLog("idle.resend", { sessionID, iteration: state.iteration })
         console.log(`\n🔄 OpenLoop: starting iteration ${state.iteration} in ${sessionID}...`)
 
         try {
@@ -238,9 +284,11 @@ export default Plugin.define({
         } catch (error) {
           state.lastError = error instanceof Error ? error.message : String(error)
           await writeState(state)
+          await debugLog("prompt.error", { sessionID, error: state.lastError })
           console.error(`\n❌ OpenLoop: failed to send prompt:`, error)
         }
       } catch (error) {
+        await debugLog("idle.error", { sessionID, error: String(error) })
         console.error(`\n❌ OpenLoop: error while handling idle for ${sessionID}:`, error)
       } finally {
         inFlight.delete(sessionID)
@@ -249,7 +297,13 @@ export default Plugin.define({
 
     // Subscribe to the public event stream.
     const controller = new AbortController()
+    await debugLog("setup.loaded", {
+      directory: String(ctx.location.directory),
+      plugin: "open-loop",
+      version: ctx.app.version,
+    })
     void (async () => {
+      await debugLog("stream.open")
       for await (const event of ctx.event.subscribe({
         types: ["session.idle", "session.text.ended"],
         signal: controller.signal,
@@ -257,12 +311,18 @@ export default Plugin.define({
         if (event.type === "session.text.ended") {
           const { sessionID, assistantMessageID, ordinal, text } = event.data
           recordText(sessionID, assistantMessageID, ordinal, text)
+          await debugLog("event.text.ended", { sessionID, assistantMessageID, ordinal, length: text.length })
         } else if (event.type === "session.idle") {
+          await debugLog("event.idle", { sessionID: event.data.sessionID })
           await handleIdle(event.data.sessionID)
         }
       }
-    })().catch((error) => {
-      if (!controller.signal.aborted) console.error(`\n❌ OpenLoop: event stream failed:`, error)
+      await debugLog("stream.closed")
+    })().catch(async (error) => {
+      if (!controller.signal.aborted) {
+        await debugLog("stream.error", { error: String(error) })
+        console.error(`\n❌ OpenLoop: event stream failed:`, error)
+      }
     })
 
     // Tools
@@ -431,6 +491,9 @@ export default Plugin.define({
       })
     })
 
-    return () => controller.abort()
+    return () => {
+      controller.abort()
+      return debugLog("setup.unloaded")
+    }
   },
 })

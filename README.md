@@ -185,7 +185,7 @@ All TypeScript errors have been fixed and the build passes successfully!
 
 1. Make sure the plugin file exists: `ls ~/.opencode/plugins/open-loop/index.ts`
 2. Verify dependencies are installed: `cd ~/.opencode && bun install`
-3. Check the OpenCode server log for `OpenLoop` errors.
+3. Check the diagnostics log: `$XDG_STATE_HOME/opencode/openloop.log` (defaults to `~/.local/state/opencode/openloop.log`). It records plugin load, received events, and every idle decision.
 
 ### Loop not stopping?
 
