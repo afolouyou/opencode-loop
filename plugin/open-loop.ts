@@ -32,6 +32,10 @@ interface LoopState {
   /** Hash of the working tree at the previous idle, used to detect stagnation. */
   lastFingerprint?: string
   stalledIterations: number
+  /** Consecutive no-change iterations before pausing. 0 disables the check. */
+  stallLimit: number
+  /** Directory whose git state is fingerprinted (usually the worktree being edited). */
+  workingDirectory: string
 }
 
 interface TextBuffer {
@@ -41,7 +45,7 @@ interface TextBuffer {
 
 const DEFAULT_COMPLETION_PROMISE = "DONE"
 const DEFAULT_MAX_ITERATIONS = 0 // 0 = unlimited
-const STALL_LIMIT = 2
+const DEFAULT_STALL_LIMIT = 2 // 0 = disabled
 const GIT_TIMEOUT_MS = 5_000
 
 const storageKey = (sessionID: string) => `openloop.state.${sessionID}`
@@ -83,22 +87,29 @@ const loopPrompt = (state: LoopState) =>
   ].join("\n")
 
 /**
- * Cheap fingerprint of the working tree. Returns undefined outside a git
- * repository (or when git is unavailable), in which case stagnation checks
- * are skipped.
+ * Cheap fingerprint of the working tree plus HEAD, so committing an iteration
+ * still counts as progress. Returns undefined outside a git repository (or
+ * when git is unavailable), in which case stagnation checks are skipped.
  */
 const gitFingerprint = async (directory: string): Promise<string | undefined> => {
   const options = { timeout: GIT_TIMEOUT_MS, maxBuffer: 8 * 1024 * 1024 }
   try {
     const status = await execFileAsync("git", ["-C", directory, "status", "--porcelain"], options)
+    let head = ""
     let diff = ""
     try {
-      const result = await execFileAsync("git", ["-C", directory, "diff", "HEAD"], options)
-      diff = result.stdout
+      head = (await execFileAsync("git", ["-C", directory, "rev-parse", "HEAD"], options)).stdout
+      diff = (await execFileAsync("git", ["-C", directory, "diff", "HEAD"], options)).stdout
     } catch {
       // Repository without commits yet: status alone is enough.
     }
-    return createHash("sha1").update(status.stdout).update("\0").update(diff).digest("hex")
+    return createHash("sha1")
+      .update(head)
+      .update("\0")
+      .update(status.stdout)
+      .update("\0")
+      .update(diff)
+      .digest("hex")
   } catch {
     return undefined
   }
@@ -139,6 +150,25 @@ export default Plugin.define({
       return [...buffer.parts.values()].join("\n")
     }
 
+    /**
+     * Background subagents run in child sessions. While a child is busy, the
+     * parent may be idle: re-sending the prompt then would duplicate work.
+     */
+    const hasBusyChildren = async (sessionID: string): Promise<boolean> => {
+      let cursor: string | undefined
+      for (let page = 0; page < 5; page++) {
+        const result = await ctx.session.list({ parentID: sessionID, limit: 100, cursor })
+        for (const child of result.data) {
+          if (child.time.archived !== undefined) continue
+          const busy = (child.time.busy ?? 0) > (child.time.idle ?? 0)
+          if (busy && child.outcome === undefined) return true
+        }
+        cursor = result.cursor.next ?? undefined
+        if (!cursor) break
+      }
+      return false
+    }
+
     const handleIdle = async (sessionID: string) => {
       if (inFlight.has(sessionID)) return
       inFlight.add(sessionID)
@@ -166,21 +196,35 @@ export default Plugin.define({
           return
         }
 
-        // Stagnation detection: pause when the working tree stops changing.
-        const fingerprint = await gitFingerprint(ctx.location.directory)
-        if (fingerprint) {
-          if (state.lastFingerprint === fingerprint) {
-            state.stalledIterations++
-          } else {
-            state.stalledIterations = 0
-            state.lastFingerprint = fingerprint
-          }
-          if (state.stalledIterations >= STALL_LIMIT) {
-            state.paused = true
-            state.lastError = `No file changes detected for ${state.stalledIterations} consecutive iterations`
-            await writeState(state)
-            console.log(`\n🛑 OpenLoop: no progress detected. Loop paused in ${sessionID}.`)
+        // Wait for background subagents instead of re-sending the prompt.
+        try {
+          if (await hasBusyChildren(sessionID)) {
+            console.log(`\n⏳ OpenLoop: subagent still running in ${sessionID}; waiting.`)
             return
+          }
+        } catch (error) {
+          console.error(`\n⚠️ OpenLoop: could not check child sessions:`, error)
+        }
+
+        // Stagnation detection: pause when the working tree stops changing.
+        const stallLimit = state.stallLimit ?? DEFAULT_STALL_LIMIT
+        const workingDirectory = state.workingDirectory ?? String(ctx.location.directory)
+        if (stallLimit > 0) {
+          const fingerprint = await gitFingerprint(workingDirectory)
+          if (fingerprint) {
+            if (state.lastFingerprint === fingerprint) {
+              state.stalledIterations++
+            } else {
+              state.stalledIterations = 0
+              state.lastFingerprint = fingerprint
+            }
+            if (state.stalledIterations >= stallLimit) {
+              state.paused = true
+              state.lastError = `No changes detected in ${workingDirectory} for ${state.stalledIterations} consecutive iterations`
+              await writeState(state)
+              console.log(`\n🛑 OpenLoop: no progress detected. Loop paused in ${sessionID}.`)
+              return
+            }
           }
         }
 
@@ -241,12 +285,28 @@ export default Plugin.define({
               type: "string",
               description: "Text that signals completion when wrapped in <promise> tags (default: DONE)",
             },
+            stallLimit: {
+              type: "number",
+              description:
+                "Pause after N consecutive iterations without git changes (0 disables the check, default: 2)",
+            },
+            workingDirectory: {
+              type: "string",
+              description:
+                "Directory whose git state is checked for progress. Use the worktree where the work happens (default: session directory)",
+            },
           },
           required: ["prompt"],
           additionalProperties: false,
         },
         async execute(input, context) {
-          const args = input as { prompt: string; maxIterations?: number; completionPromise?: string }
+          const args = input as {
+            prompt: string
+            maxIterations?: number
+            completionPromise?: string
+            stallLimit?: number
+            workingDirectory?: string
+          }
           const sessionID = String(context.sessionID)
 
           const existing = await readState(sessionID)
@@ -268,6 +328,8 @@ export default Plugin.define({
             startedAt: now,
             updatedAt: now,
             stalledIterations: 0,
+            stallLimit: args.stallLimit ?? DEFAULT_STALL_LIMIT,
+            workingDirectory: args.workingDirectory ?? String(ctx.location.directory),
           }
           await writeState(state)
 
@@ -278,6 +340,7 @@ export default Plugin.define({
               "",
               `Max re-sends: ${state.maxIterations === 0 ? "Unlimited" : state.maxIterations}`,
               `Completion: <promise>${state.completionPromise}</promise>`,
+              `Progress check: ${state.stallLimit === 0 ? "disabled" : `${state.stallLimit} stalled iterations`} in ${state.workingDirectory}`,
               "",
               "The loop will continue on your next idle. Work on the task now!",
               `When complete, output: <promise>${state.completionPromise}</promise>`,
@@ -356,6 +419,8 @@ export default Plugin.define({
               `Iteration: ${state.iteration}${state.maxIterations > 0 ? ` / ${state.maxIterations}` : ""}`,
               `Running for: ${elapsedMin} minutes`,
               `Completion: <promise>${state.completionPromise}</promise>`,
+              `Working directory: ${state.workingDirectory}`,
+              `Progress check: ${state.stallLimit === 0 ? "disabled" : `pauses after ${state.stallLimit} stalled iterations`}`,
               ...(state.lastError ? [`Last error: ${state.lastError}`] : []),
               "",
               `Prompt: "${truncate(state.prompt, 80)}"`,

@@ -76,10 +76,12 @@ cd opencode-loop
 
 ## Options
 
-| Option                      | Description                                       | Default |
-| --------------------------- | ------------------------------------------------- | ------- |
-| `--max-iterations N`        | Maximum number of re-sends (0 = unlimited)         | `0`     |
-| `--completion-promise TEXT` | Custom completion signal text                     | `DONE`  |
+| Option                      | Description                                                    | Default |
+| --------------------------- | -------------------------------------------------------------- | ------- |
+| `--max-iterations N`        | Maximum number of re-sends (0 = unlimited)                      | `0`     |
+| `--completion-promise TEXT` | Custom completion signal text                                  | `DONE`  |
+| `--stall-limit N`           | Pause after N iterations without git changes (0 disables)       | `2`     |
+| `--workdir PATH`            | Directory whose git state is checked (use the actual worktree)  | session dir |
 
 ## How It Works
 
@@ -108,7 +110,11 @@ Or with a custom promise:
 
 ### Stagnation Detection
 
-Between iterations the plugin fingerprints the git working tree (`git status` + `git diff HEAD`). If nothing changes for two consecutive iterations, the loop pauses instead of burning tokens. Use `/loop-resume` after fixing the cause.
+Between iterations the plugin fingerprints `HEAD` plus the git working tree (`git status` + `git diff HEAD`) of the configured directory (`--workdir`, default: the session directory). Committing an iteration still counts as progress. If nothing changes for `--stall-limit` consecutive iterations, the loop pauses instead of burning tokens. Pass `--stall-limit 0` to disable it. Use `/loop-resume` after fixing the cause.
+
+### Subagents
+
+Background subagents run in child sessions. While a child session is busy, the plugin does not re-send the prompt, so the parent waits for the subagent result instead of duplicating work. The completion promise must be output by the parent session, not only by a subagent.
 
 ## Files Installed
 
